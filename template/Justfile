@@ -210,6 +210,8 @@ test project env=default_python *args:
 
 # Run pytest for every project using the given Python version.
 # Skips directories that don't have a pyproject.toml.
+# A failing project does not stop the run: the failed projects are listed at the
+# end and the recipe exits non-zero. Ctrl-C stops the whole run.
 # Extra pytest args follow env and are forwarded verbatim (quoting preserved).
 # Example: just test-all 3.10 -k test_foo
 # Example: just test-all 3.10 -k "serialize and not slow"
@@ -220,42 +222,64 @@ test-all env=default_python *args:
     #!/usr/bin/env bash
     set -euo pipefail
     shift 1  # drop env; "$@" is now just the extra pytest args
+    # Without this, Ctrl-C would only end the current project and the loop would go on.
+    trap 'exit 130' INT
+    failed=()
     for d in projects/*; do
         if [ -f "$d/pyproject.toml" ]; then
             project_name=$(basename "$d")
             echo "--- Running tests for $project_name with Python {{env}} ---"
-            just test "$project_name" {{env}} "$@"
+            just test "$project_name" {{env}} "$@" || failed+=("$project_name")
         fi
     done
+    if (( ${#failed[@]} )); then
+        echo "Tests FAILED with Python {{env}} for: ${failed[*]}" >&2
+        exit 1
+    fi
 
 # Run pytest for every project across all configured Python environments.
 # Reads python-versions from [tool.monorepo.test] in pyproject.toml.
+# Like test-all, a failing version does not stop the run.
 [group('tests')]
 test-all-envs:
     #!/usr/bin/env bash
     set -euo pipefail
+    trap 'exit 130' INT
     envs=$(uv run --python "{{tooling_python}}" .monorepo/python_versions.py --format versions)
+    failed=()
     for env in $envs; do
         echo "=== Testing with Python $env ==="
-        just test-all "$env"
+        just test-all "$env" || failed+=("$env")
     done
+    if (( ${#failed[@]} )); then
+        echo "Tests FAILED with Python ${failed[*]} (failed projects are listed at the end of each run)" >&2
+        exit 1
+    fi
 
 # Run tests only for projects affected by changes vs a base ref.
+# Like test-all, a failing project does not stop the run.
 # Example: just test-affected origin/main 3.11
 [group('tests')]
 [group('basics')]
 test-affected ref="origin/main" env=default_python:
     #!/usr/bin/env bash
     set -euo pipefail
+    trap 'exit 130' INT
     packages=$(git diff --name-only {{ref}} | uv run --python "{{tooling_python}}" .monorepo/affected_tests.py)
     if [ -z "$packages" ]; then
         echo "No projects affected. Nothing to do."
         exit 0
     fi
     echo "Affected projects: $packages"
+    failed=()
     for pkg in $packages; do
-        just test "$pkg" {{env}}
+        echo "--- Running tests for $pkg with Python {{env}} ---"
+        just test "$pkg" {{env}} || failed+=("$pkg")
     done
+    if (( ${#failed[@]} )); then
+        echo "Tests FAILED with Python {{env}} for: ${failed[*]}" >&2
+        exit 1
+    fi
 
 # Compile the Rust extension in-place for a single native project.
 # The .so lands in src/..., directly visible to the uv editable install.
@@ -364,6 +388,7 @@ build-native-wheels pkg archs="auto":
 # archs: "auto" for host arch only (suitable for PRs); space-separated list for
 #        multi-arch builds (caller must configure QEMU first for non-native arches).
 # packages: space-separated project names, or 'all' to build every native project.
+# Like test-all, a failing project does not stop the run.
 # Example: just test-native-wheels                               # host arch only, all native projects
 # Example: just test-native-wheels "x86_64 i686 aarch64"          # multi-arch (nightly/release)
 # Example: just test-native-wheels auto "dissect.util dissect.fve" # specific projects only
@@ -371,10 +396,16 @@ build-native-wheels pkg archs="auto":
 test-native-wheels archs="auto" packages="all":
     #!/usr/bin/env bash
     set -euo pipefail
+    trap 'exit 130' INT
     to_build="{{packages}}"
     if [[ "$to_build" == "all" ]]; then
         to_build=$(uv run --python "{{tooling_python}}" .monorepo/native_projects.py)
     fi
+    failed=()
     for pkg in $to_build; do
-        just build-native-wheels "$pkg" "{{archs}}"
+        just build-native-wheels "$pkg" "{{archs}}" || failed+=("$pkg")
     done
+    if (( ${#failed[@]} )); then
+        echo "Wheel build or tests FAILED for: ${failed[*]}" >&2
+        exit 1
+    fi
