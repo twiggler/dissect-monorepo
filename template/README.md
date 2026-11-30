@@ -116,8 +116,16 @@ pip install dissect
 If your system doesn't allow installing packages with `pip` (for example, you get an `externally-managed-environment` error), you can use [uv](https://docs.astral.sh/uv/) instead. To run a tool once without installing it:
 
 ```bash
-uvx --python 3.12 --from dissect target-query -f mft <PATH_TO_YOUR_IMAGE>
+uvx dissect query -f mft <PATH_TO_YOUR_IMAGE>
 ```
+
+Or to install the tools so they are always available on your `PATH`:
+
+```bash
+uv tool install dissect --with-executables-from dissect.target
+```
+
+Both commands install Dissect in its own isolated environment and leave your system Python alone.
 
 ## Development instructions
 
