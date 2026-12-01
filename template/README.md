@@ -116,6 +116,7 @@ pip install dissect
 If your system doesn't allow installing packages with `pip` (for example, you get an `externally-managed-environment` error), you can use [uv](https://docs.astral.sh/uv/) instead. To run a tool once without installing it:
 
 ```bash
+# dissect query is an alias for target-query
 uvx dissect query -f mft <PATH_TO_YOUR_IMAGE>
 ```
 
