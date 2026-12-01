@@ -117,16 +117,16 @@ If your system doesn't allow installing packages with `pip` (for example, you ge
 
 ```bash
 # dissect query is an alias for target-query
-uvx dissect query -f mft <PATH_TO_YOUR_IMAGE>
+uvx --python 3.13 dissect query -f mft <PATH_TO_YOUR_IMAGE>
 ```
 
 Or to install the tools so they are always available on your `PATH`:
 
 ```bash
-uv tool install dissect --with-executables-from dissect.target
+uv tool install --python 3.13 dissect --with-executables-from dissect.target
 ```
 
-Both commands install Dissect in its own isolated environment and leave your system Python alone.
+Both commands install Dissect in its own isolated environment and leave your system Python alone. The `--python` option makes uv use a Python version Dissect supports, rather than the newest one on your system.
 
 ## Development instructions
 
