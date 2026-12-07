@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["httpx"]
+# dependencies = ["PyGithub>=2.1"]
 # ///
 """Migrate a PR from a per-project repo to the dissect monorepo.
 
@@ -64,6 +64,7 @@ the changes apply, without pushing or creating anything.
 
 import argparse
 import base64
+import json
 import os
 import re
 import shlex
@@ -74,7 +75,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
+from github import Auth, Github, GithubException
+from github.Commit import Commit as GithubCommit
 
 GITHUB_API = "https://api.github.com"
 
@@ -138,7 +140,7 @@ class PullRequest:
     base_ref: str
     head_sha: str
     merge_base: str
-    commits: list[dict]  # the PR's own commits, oldest first; merges of the base branch are left out
+    commits: list[GithubCommit]  # the PR's own commits, oldest first; merges of the base branch are left out
     stacked: bool  # based on another PR's branch instead of the default branch
     archived: bool  # the legacy repository is archived
 
@@ -199,63 +201,11 @@ def git_auth_env(token: str) -> dict[str, str]:
 # ── GitHub API ────────────────────────────────────────────────────────────────
 
 
-def api(client: httpx.Client, method: str, path: str, **kwargs: object) -> httpx.Response:
-    """Call the GitHub API and exit with GitHub's error message if the call fails.
-
-    path is relative to the API root, or a full URL such as a pagination link.
-    """
-    url = path if path.startswith("https://") else f"{GITHUB_API}{path}"
-    resp = client.request(method, url, **kwargs)
-    if resp.is_error:
-        try:
-            body = resp.json()
-            detail = " ".join(filter(None, [body.get("message"), str(body.get("errors") or "")]))
-        except ValueError:
-            detail = resp.text
-        sys.exit(f"error: GitHub API {method} {path} returned {resp.status_code}: {detail}")
-    return resp
-
-
-def api_get(client: httpx.Client, path: str) -> httpx.Response:
-    return api(client, "GET", path)
-
-
-def api_get_all(client: httpx.Client, path: str) -> list[dict]:
-    """GET every page of a list endpoint; GitHub returns 30 items per page by default."""
-    items: list[dict] = []
-    url: str | None = f"{path}?per_page=100"
-    while url:
-        resp = api_get(client, url)
-        items += resp.json()
-        url = resp.links.get("next", {}).get("url")
-    return items
-
-
-def fetch_pr(client: httpx.Client, repo: Repo, number: int) -> dict:
-    return api_get(client, f"/repos/{repo}/pulls/{number}").json()
-
-
-def fetch_pr_commits(client: httpx.Client, repo: Repo, number: int) -> list[dict]:
-    return api_get_all(client, f"/repos/{repo}/pulls/{number}/commits")
-
-
-def fetch_merge_base(client: httpx.Client, repo: Repo, base_ref: str, head_sha: str) -> str:
-    """Return the commit GitHub diffs the PR head against under "Files changed"."""
-    compare = api_get(client, f"/repos/{repo}/compare/{base_ref}...{head_sha}?per_page=1").json()
-    return compare["merge_base_commit"]["sha"]
-
-
-def fetch_repo(client: httpx.Client, repo: Repo) -> dict:
-    return api_get(client, f"/repos/{repo}").json()
-
-
-def fetch_authenticated_user(client: httpx.Client) -> str:
-    return api_get(client, "/user").json()["login"]
-
-
-def is_user_account(client: httpx.Client, login: str) -> bool:
-    """Return False for organisations."""
-    return api_get(client, f"/users/{login}").json()["type"] == "User"
+def github_error(exc: GithubException) -> str:
+    """Return GitHub's error message and details for a failed API call."""
+    data = exc.data if isinstance(exc.data, dict) else {}
+    detail = " ".join(filter(None, [data.get("message"), str(data.get("errors") or "")]))
+    return f"error: GitHub API returned {exc.status}: {detail or exc}"
 
 
 # ── Path classification ───────────────────────────────────────────────────────
@@ -318,26 +268,26 @@ def parse_remote_url(url: str) -> Repo:
 # ── Step 1: read the PR ───────────────────────────────────────────────────────
 
 
-def load_pr(client: httpx.Client, url: str) -> PullRequest:
+def load_pr(gh: Github, url: str) -> PullRequest:
     repo, number = parse_pr_url(url)
     print(f"Fetching PR data for {url} ...", file=sys.stderr)
-    data = fetch_pr(client, repo, number)
-    if data["merged_at"]:
+    gh_repo = gh.get_repo(str(repo))
+    gh_pr = gh_repo.get_pull(number)
+    if gh_pr.merged:
         sys.exit(f"error: {url} is already merged, so its changes are part of the monorepo.")
 
-    repo_data = fetch_repo(client, repo)
-    base_ref = data["base"]["ref"]
-    stacked = base_ref != repo_data["default_branch"]
+    base_ref = gh_pr.base.ref
+    stacked = base_ref != gh_repo.default_branch
     if stacked:
         print(
-            f"warning: the PR is based on {base_ref}, not {repo_data['default_branch']}. Its changes only "
+            f"warning: the PR is based on {base_ref}, not {gh_repo.default_branch}. Its changes only "
             f"apply once those on {base_ref} are in the monorepo.",
             file=sys.stderr,
         )
 
     print("Fetching commit list ...", file=sys.stderr)
     # Merges of the base branch into the PR branch bring in no changes of the PR's own.
-    commits = [c for c in fetch_pr_commits(client, repo, number) if len(c["parents"]) == 1]
+    commits = [c for c in gh_pr.get_commits() if len(c.parents) == 1]
     if not commits:
         sys.exit(f"error: {url} consists of merge commits only; there is nothing to migrate.")
 
@@ -345,15 +295,15 @@ def load_pr(client: httpx.Client, url: str) -> PullRequest:
         url=url,
         repo=repo,
         number=number,
-        title=data["title"],
-        body=data.get("body") or "",
-        author=data["user"]["login"],
+        title=gh_pr.title,
+        body=gh_pr.body or "",
+        author=gh_pr.user.login,
         base_ref=base_ref,
-        head_sha=data["head"]["sha"],
-        merge_base=fetch_merge_base(client, repo, base_ref, data["head"]["sha"]),
+        head_sha=gh_pr.head.sha,
+        merge_base=gh_repo.compare(base_ref, gh_pr.head.sha).merge_base_commit.sha,
         commits=commits,
         stacked=stacked,
-        archived=repo_data["archived"],
+        archived=gh_repo.archived,
     )
 
 
@@ -411,12 +361,8 @@ def changed_files(base: str, head: str, cwd: str) -> dict[str, str]:
 
 def changed_lfs_objects(head: str, changed: dict[str, str], cwd: str) -> dict[str, str]:
     """Return {path: LFS object id} for the LFS files the PR adds or modifies."""
-    objects = {}
-    for line in git(["lfs", "ls-files", "--long", head], cwd=cwd).stdout.splitlines():
-        oid, _, path = line.split(" ", 2)
-        if changed.get(path, "D") != "D":
-            objects[path] = oid
-    return objects
+    listing = json.loads(git(["lfs", "ls-files", "--json", head], cwd=cwd).stdout)
+    return {f["name"]: f["oid"] for f in listing["files"] or [] if changed.get(f["name"], "D") != "D"}
 
 
 def squash_pr(pr: PullRequest, package_name: str, tmp_dir: str, auth: dict[str, str]) -> Squash:
@@ -457,28 +403,27 @@ def squash_commit_metadata(pr: PullRequest) -> tuple[str, dict[str, str]]:
     else with commits in the PR, or credited in a Co-authored-by trailer, becomes a
     co-author. The body lists the original commit messages, as GitHub's squash merge does.
     """
-    author = next((c for c in pr.commits if (c["author"] or {}).get("login") == pr.author), pr.commits[0])
-    author = author["commit"]["author"]
+    author = next((c for c in pr.commits if c.author and c.author.login == pr.author), pr.commits[0]).commit.author
 
     co_authors: dict[str, str] = {}
     entries = []
     for c in pr.commits:
-        commit_author = c["commit"]["author"]
-        co_authors.setdefault(commit_author["email"].lower(), f"{commit_author['name']} <{commit_author['email']}>")
-        for name, email in CO_AUTHOR_RE.findall(c["commit"]["message"]):
+        commit_author = c.commit.author
+        co_authors.setdefault(commit_author.email.lower(), f"{commit_author.name} <{commit_author.email}>")
+        for name, email in CO_AUTHOR_RE.findall(c.commit.message):
             co_authors.setdefault(email.lower(), f"{name} <{email}>")
-        subject, _, body = CO_AUTHOR_RE.sub("", c["commit"]["message"]).strip().partition("\n")
+        subject, _, body = CO_AUTHOR_RE.sub("", c.commit.message).strip().partition("\n")
         entries.append(f"* {subject}" + (f"\n\n{body.strip()}" if body.strip() else ""))
-    co_authors.pop(author["email"].lower(), None)
+    co_authors.pop(author.email.lower(), None)
 
     separator = "\n\n" if any("\n" in entry for entry in entries) else "\n"
     trailers = [f"Co-authored-by: {co_author}" for co_author in co_authors.values()]
     trailers.append(f"Migrated-from: {pr.url}")
     message = f"{pr.title}\n\n{separator.join(entries)}\n\n" + "\n".join(trailers) + "\n"
     author_env = {
-        "GIT_AUTHOR_NAME": author["name"],
-        "GIT_AUTHOR_EMAIL": author["email"],
-        "GIT_AUTHOR_DATE": pr.commits[-1]["commit"]["author"]["date"],
+        "GIT_AUTHOR_NAME": author.name,
+        "GIT_AUTHOR_EMAIL": author.email,
+        "GIT_AUTHOR_DATE": pr.commits[-1].commit.author.date.isoformat(),
     }
     return message, author_env
 
@@ -585,27 +530,22 @@ def build_pr_body(pr: PullRequest, squash: Squash, package_name: str, migrated_b
     return f"> [!NOTE]\n{origin_note}\n---\n\n{body}\n\n---\n\n**Migration notes**\n\n{notes_text}\n"
 
 
-def open_draft_pr(
-    client: httpx.Client,
-    pr: PullRequest,
-    body: str,
-    target: Repo,
-    origin: Repo,
-    branch_name: str,
-) -> str:
+def open_draft_pr(gh: Github, pr: PullRequest, body: str, target: Repo, origin: Repo, branch_name: str) -> str:
     """Open the draft PR on the target and return its URL."""
     print(f"Opening draft PR on {target} ...", file=sys.stderr)
-    payload = {
-        "title": f"[migrated] {pr.title}",
-        "body": body,
-        "head": f"{origin.owner}:{branch_name}",  # GitHub also accepts owner:branch when origin is the target
-        "base": MONOREPO_BRANCH,
-        "draft": True,
-    }
+    options = {}
     # "Allow edits by maintainers" only applies to PRs from a fork, and only to forks owned by a user.
-    if not origin.same_as(target) and is_user_account(client, origin.owner):
-        payload["maintainer_can_modify"] = True
-    return api(client, "POST", f"/repos/{target}/pulls", json=payload).json()["html_url"]
+    if not origin.same_as(target) and gh.get_user(origin.owner).type == "User":
+        options["maintainer_can_modify"] = True
+    new_pr = gh.get_repo(str(target), lazy=True).create_pull(
+        base=MONOREPO_BRANCH,
+        head=f"{origin.owner}:{branch_name}",  # GitHub also accepts owner:branch when origin is the target
+        title=f"[migrated] {pr.title}",
+        body=body,
+        draft=True,
+        **options,
+    )
+    return new_pr.html_url
 
 
 def print_dry_run(squash: Squash, commit: str, body: str, target: Repo, monorepo_path: Path) -> None:
@@ -670,6 +610,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    try:
+        migrate(args)
+    except GithubException as exc:
+        sys.exit(github_error(exc))
+
+
+def migrate(args: argparse.Namespace) -> None:
     if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode != 0:
         sys.exit("error: git-lfs is required but not installed. See https://git-lfs.com.")
 
@@ -688,44 +635,38 @@ def main() -> None:
 
     token = resolve_token()
     auth = git_auth_env(token)
-    headers = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
+    gh = Github(auth=Auth.Token(token), per_page=100)
+    pr = load_pr(gh, args.pr_url)
 
-    with httpx.Client(headers=headers, follow_redirects=True) as client:
-        pr = load_pr(client, args.pr_url)
+    # Closed PRs and archived repositories can still be migrated: everything the script
+    # reads stays available. Archived repositories just don't accept the comment.
+    targets_monorepo = target.same_as(parse_remote_url(MONOREPO_URL))
+    if not targets_monorepo:
+        print(f"Note: the target is not {MONOREPO_URL}; the original PR gets no comment.", file=sys.stderr)
+    elif pr.archived:
+        print(f"Note: {pr.repo} is archived; the original PR gets no comment.", file=sys.stderr)
+    print(f"Pushing to {origin}, opening PR on {target}", file=sys.stderr)
 
-        # Closed PRs and archived repositories can still be migrated: everything the script
-        # reads stays available. Archived repositories just don't accept the comment.
-        targets_monorepo = target.same_as(parse_remote_url(MONOREPO_URL))
-        if not targets_monorepo:
-            print(f"Note: the target is not {MONOREPO_URL}; the original PR gets no comment.", file=sys.stderr)
-        elif pr.archived:
-            print(f"Note: {pr.repo} is archived; the original PR gets no comment.", file=sys.stderr)
-        print(f"Pushing to {origin}, opening PR on {target}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="migrate_pr_") as tmp_dir:
+        squash = squash_pr(pr, package_name, tmp_dir, auth)
+        commit = commit_onto_target(squash, pr, package_name, target, monorepo_path, tmp_dir, auth)
+        body = build_pr_body(pr, squash, package_name, gh.get_user().login)
+        if args.dry_run:
+            print_dry_run(squash, commit, body, target, monorepo_path)
+            return
+        fetch_lfs_objects(squash, pr, monorepo_path, tmp_dir, auth)
 
-        with tempfile.TemporaryDirectory(prefix="migrate_pr_") as tmp_dir:
-            squash = squash_pr(pr, package_name, tmp_dir, auth)
-            commit = commit_onto_target(squash, pr, package_name, target, monorepo_path, tmp_dir, auth)
-            body = build_pr_body(pr, squash, package_name, fetch_authenticated_user(client))
-            if args.dry_run:
-                print_dry_run(squash, commit, body, target, monorepo_path)
-                return
-            fetch_lfs_objects(squash, pr, monorepo_path, tmp_dir, auth)
+    print(f"Pushing {branch_name} to {origin} ...", file=sys.stderr)
+    push_branch(branch_name, commit, squash, monorepo_path, auth)
+    new_pr_url = open_draft_pr(gh, pr, body, target, origin, branch_name)
+    print(f"Draft PR created: {new_pr_url}", file=sys.stderr)
 
-        print(f"Pushing {branch_name} to {origin} ...", file=sys.stderr)
-        push_branch(branch_name, commit, squash, monorepo_path, auth)
-        new_pr_url = open_draft_pr(client, pr, body, target, origin, branch_name)
-        print(f"Draft PR created: {new_pr_url}", file=sys.stderr)
+    if targets_monorepo and not pr.archived:
+        comment = f"This PR has been migrated to the dissect monorepo: {new_pr_url}"
+        gh.get_repo(str(pr.repo), lazy=True).get_issue(pr.number).create_comment(comment)
+        print("Comment posted on original PR.", file=sys.stderr)
 
-        if targets_monorepo and not pr.archived:
-            api(
-                client,
-                "POST",
-                f"/repos/{pr.repo}/issues/{pr.number}/comments",
-                json={"body": f"This PR has been migrated to the dissect monorepo: {new_pr_url}"},
-            )
-            print("Comment posted on original PR.", file=sys.stderr)
-
-        print(f"\nDone! Review the draft and un-draft when ready: {new_pr_url}")
+    print(f"\nDone! Review the draft and un-draft when ready: {new_pr_url}")
 
 
 if __name__ == "__main__":
