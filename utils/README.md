@@ -52,6 +52,11 @@ The script pushes the branch to the `origin` remote of the clone it runs in, and
 PR on the monorepo. `--target` overrides the monorepo URL, for example to test against a
 copy of the monorepo.
 
+A migration shows up on the original PR even without the comment: the new PR and its
+commit link it, and the PR body mentions people. So against anything other than
+`fox-it/dissect`, a PR from a `fox-it` repository can only be migrated with `--dry-run`. To
+test real runs, migrate PRs from a copy of a legacy repository outside `fox-it` instead.
+
 Run it from a clone of your fork, so you can keep pushing to the migrated PR. No write
 access to the monorepo is needed. The PR allows edits by maintainers; GitHub supports that
 for forks owned by a user, not for forks owned by an organisation.
@@ -115,8 +120,7 @@ uv run utils/migrate_pr.py https://github.com/fox-it/dissect.util/pull/42 \
    draft PR on the target titled `[migrated] <original title>`.
 6. Posts a comment on the original PR with a link to the new draft. This step is skipped
    if the legacy repository is archived, because archived repositories don't accept
-   comments, and if the target is not `fox-it/dissect`, so test runs against a copy of
-   the monorepo leave the original PR alone.
+   comments.
 
 The PR is always squashed. Replaying its commits one by one fails for PRs that merged the
 legacy default branch into their branch, which about a third of the open PRs did. The

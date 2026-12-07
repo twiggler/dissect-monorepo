@@ -78,9 +78,12 @@ from github.Commit import Commit as GithubCommit
 
 GITHUB_API = "https://api.github.com"
 
-# The monorepo. The original PR only gets a "migrated" comment when the target is this repo,
-# so test runs against a copy never comment on real PRs.
 MONOREPO_URL = "https://github.com/fox-it/dissect"
+# Owner of the legacy per-project repositories. A migration shows up on the original PR: the
+# new PR's body and commit message link it, the body mentions people, and the script
+# comments on it. So a real run from a legacy PR is only allowed when it targets the real
+# monorepo; test runs against a copy use --dry-run, or a PR in a sandbox copy of a legacy repo.
+LEGACY_OWNER = "fox-it"
 # The repository migrated PRs are opened on. Switch to MONOREPO_URL at go-live; until then
 # that is still the legacy meta-package repo.
 DEFAULT_TARGET = "https://github.com/twiggler/dissect-monorepo-test"
@@ -606,6 +609,12 @@ def migrate(args: argparse.Namespace) -> None:
     package_name = normalize_package_name(source.name)
     origin = parse_remote_url(get_remote_url(monorepo_path))
     target = parse_remote_url(args.target)
+    if source.owner.lower() == LEGACY_OWNER and not target.same_as(parse_remote_url(MONOREPO_URL)) and not args.dry_run:
+        sys.exit(
+            f"error: {target} is not the monorepo, and a real run would still show up on {args.pr_url}:\n"
+            f"the new PR and its commit link it, and the PR body mentions people. Use --dry-run, or\n"
+            f"test with a PR from a copy of {source.name} outside {LEGACY_OWNER}."
+        )
 
     branch_name = f"migrate/{package_name}/pr-{pr_number}"
     if git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}"], cwd=monorepo_path, check=False).stdout:
@@ -621,10 +630,7 @@ def migrate(args: argparse.Namespace) -> None:
 
     # Closed PRs and archived repositories can still be migrated: everything the script
     # reads stays available. Archived repositories just don't accept the comment.
-    targets_monorepo = target.same_as(parse_remote_url(MONOREPO_URL))
-    if not targets_monorepo:
-        print(f"Note: the target is not {MONOREPO_URL}; the original PR gets no comment.", file=sys.stderr)
-    elif pr.archived:
+    if pr.archived:
         print(f"Note: {pr.repo} is archived; the original PR gets no comment.", file=sys.stderr)
     print(f"Pushing to {origin}, opening PR on {target}", file=sys.stderr)
 
@@ -642,7 +648,7 @@ def migrate(args: argparse.Namespace) -> None:
     new_pr_url = open_draft_pr(gh, pr, body, target, origin, branch_name)
     print(f"Draft PR created: {new_pr_url}", file=sys.stderr)
 
-    if targets_monorepo and not pr.archived:
+    if not pr.archived:
         comment = f"This PR has been migrated to the dissect monorepo: {new_pr_url}"
         gh.get_repo(str(pr.repo), lazy=True).get_issue(pr.number).create_comment(comment)
         print("Comment posted on original PR.", file=sys.stderr)
