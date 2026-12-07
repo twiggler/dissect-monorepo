@@ -98,16 +98,16 @@ uv run utils/migrate_pr.py https://github.com/fox-it/dissect.util/pull/42 \
 
 1. Fetches the PR, its commits and its merge base from the GitHub API.
 2. Fetches the merge base and the head of the PR into a throwaway bare repository, and
-   rewrites both trees to the monorepo layout:
+   diffs them, which gives what GitHub shows under "Files changed". The diff is written
+   with the paths of the monorepo layout:
    - `dissect/...` → `projects/<package>/src/dissect/...`
    - everything else → `projects/<package>/...`; root-level files other than `tests/` are
      flagged for review
    - changes to paths the migration did not carry over or replaced (`tox.ini`, `.github/`,
      `.gitignore`, `.git-blame-ignore-revs`, `tests/_docs/Makefile`, `pyproject.toml`)
      are dropped
-3. Applies the diff between the two trees, which is what GitHub shows under "Files
-   changed", to the target's `main` in a temporary index, and commits it. Your working
-   tree and current branch are not touched.
+3. Applies the diff to the target's `main` in a temporary index, and commits it. Your
+   working tree and current branch are not touched.
 4. The commit's author is the PR author, as they appear in their own commits. Other
    commit authors become `Co-authored-by:` trailers, and the message lists the original
    commit messages and ends with a `Migrated-from:` trailer.

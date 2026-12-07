@@ -31,15 +31,13 @@ the changes apply, without pushing or creating anything.
 #    separate repository keeps the legacy objects out of the user's clone. Being bare,
 #    nothing is checked out, so no LFS file is downloaded.
 #
-#    Both snapshots are rewritten to the monorepo layout (rewrite_tree). git mktree builds
-#    new tree objects that reuse the existing file and directory objects, so the rewrite
-#    reads and writes no file contents:
+#    git diff-tree between the two snapshots is the whole PR as a single patch. It is
+#    written with the monorepo paths in place (squash_patch): git prefixes every path in a
+#    diff with --src-prefix/--dst-prefix, so one diff covers dissect/ with one prefix and
+#    a second diff covers everything else, except the paths in DROP_PATHS, with another:
 #
-#        <root>/dissect/...  ->  projects/<package>/src/dissect/...
-#        <root>/<other>      ->  projects/<package>/<other>        (tests/, README.md, ...)
-#
-#    git diff-tree between the two rewritten trees is the whole PR as a single patch, with
-#    the paths in DROP_PATHS left out.
+#        dissect/...  ->  projects/<package>/src/dissect/...
+#        <other>      ->  projects/<package>/<other>        (tests/, README.md, ...)
 #
 # 3. Commit the patch on top of the target's main (commit_onto_target). main is fetched
 #    into the user's clone and read into a temporary index file, and the patch is applied
@@ -102,7 +100,7 @@ MONOREPO_BRANCH = "main"
 DROP_PATHS = ("tox.ini", ".github", ".gitignore", ".git-blame-ignore-revs", "tests/_docs/Makefile", "pyproject.toml")
 
 # migrate/migrate.sh moves the package into src/ (--path-rename dissect/:src/dissect/); the
-# rest of the repository stays at the project root. rewrite_tree applies the same layout.
+# rest of the repository stays at the project root. squash_patch applies the same layout.
 PACKAGE_DIR = "dissect"
 SRC_DIR = "src"
 
@@ -317,40 +315,36 @@ def fetch_source(tmp_dir: str, pr: PullRequest, auth: dict[str, str]) -> None:
     git(["fetch", "--depth", "1", "source", pr.merge_base, pr.head_sha], cwd=tmp_dir, env=auth)
 
 
-def mktree(entries: list[str], cwd: str) -> str:
-    """Write a tree object from `git ls-tree -z` style entries and return its id.
+def squash_patch(pr: PullRequest, package_name: str, cwd: str) -> str:
+    """Return the diff between the PR's merge base and its head as a patch with monorepo paths.
 
-    git mktree does not check for duplicate names; it writes a corrupt tree instead.
+    Each path gets the prefix of its place in the monorepo: dissect/ moves under
+    projects/<package>/src/, everything else under projects/<package>/. --no-renames
+    because git writes "rename from/to" lines without the prefix; a renamed file becomes a
+    deletion and an addition instead, which applies the same.
     """
-    return git(["mktree", "-z"], cwd=cwd, input="".join(f"{entry}\0" for entry in entries)).stdout.strip()
+    project = f"projects/{package_name}"
 
+    def diff(prefix: str, *pathspec: str) -> str:
+        return git(
+            [
+                "diff-tree",
+                "-p",
+                "--binary",
+                "--full-index",  # git apply --3way needs unambiguous blob ids
+                "--no-renames",
+                f"--src-prefix=a/{prefix}/",
+                f"--dst-prefix=b/{prefix}/",
+                pr.merge_base,
+                pr.head_sha,
+                "--",
+                *pathspec,
+            ],
+            cwd=cwd,
+        ).stdout
 
-def tree_entry(name: str, tree_id: str) -> str:
-    """Return a `git ls-tree` style entry for a directory."""
-    return f"040000 tree {tree_id}\t{name}"
-
-
-def entry_name(entry: str) -> str:
-    """Return the file name of a `git ls-tree -z` entry: everything after the first tab."""
-    return entry.partition("\t")[2]
-
-
-def rewrite_tree(commit: str, package_name: str, cwd: str) -> str:
-    """Return a tree with the commit's files at their monorepo paths.
-
-    dissect/ moves to projects/<package>/src/dissect/, everything else to projects/<package>/.
-    The entries keep pointing at the existing objects, so no file contents are touched.
-    """
-    entries = [entry for entry in git(["ls-tree", "-z", commit], cwd=cwd).stdout.split("\0") if entry]
-    if {PACKAGE_DIR, SRC_DIR} <= {entry_name(entry) for entry in entries}:
-        sys.exit(f"error: {commit} already has a top-level {SRC_DIR}/, so its {PACKAGE_DIR}/ cannot move there.")
-
-    entries = [
-        tree_entry(SRC_DIR, mktree([entry], cwd)) if entry_name(entry) == PACKAGE_DIR else entry for entry in entries
-    ]
-    for directory in (package_name, "projects"):
-        entries = [tree_entry(directory, mktree(entries, cwd))]
-    return mktree(entries, cwd)
+    rest = [f":(exclude){path}" for path in (PACKAGE_DIR, *DROP_PATHS)]
+    return diff(f"{project}/{SRC_DIR}", PACKAGE_DIR) + diff(project, *rest)
 
 
 def changed_files(base: str, head: str, cwd: str) -> dict[str, str]:
@@ -369,20 +363,7 @@ def squash_pr(pr: PullRequest, package_name: str, tmp_dir: str, auth: dict[str, 
     print("Fetching the PR's merge base and head ...", file=sys.stderr)
     fetch_source(tmp_dir, pr, auth)
     changed = changed_files(pr.merge_base, pr.head_sha, tmp_dir)
-    patch = git(
-        [
-            "diff-tree",
-            "-p",
-            "--binary",
-            "--full-index",  # git apply --3way needs unambiguous blob ids
-            "-M",
-            rewrite_tree(pr.merge_base, package_name, tmp_dir),
-            rewrite_tree(pr.head_sha, package_name, tmp_dir),
-            "--",
-            *(f":(exclude)projects/{package_name}/{dropped}" for dropped in DROP_PATHS),
-        ],
-        cwd=tmp_dir,
-    ).stdout
+    patch = squash_patch(pr, package_name, tmp_dir)
     squash = Squash(patch, changed, changed_lfs_objects(pr.head_sha, changed, tmp_dir))
     if not patch:
         sys.exit(f"error: nothing to migrate; the PR only changes {', '.join(squash.dropped)}.")
