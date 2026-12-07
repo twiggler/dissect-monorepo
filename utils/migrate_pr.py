@@ -380,6 +380,19 @@ def squash_pr(pr: PullRequest, package_name: str, tmp_dir: str, auth: dict[str, 
 # ── Step 3: commit the patch on top of the target's main ──────────────────────
 
 
+def author_login(commit: GithubCommit) -> str | None:
+    """Return the GitHub login of the commit's author, or None if the commit is not linked to an account.
+
+    GitHub links commits by email address. Without a match it sends null, but for a commit
+    without an email address it sends an empty object, and reading its login makes PyGithub
+    try to fetch it, which fails.
+    """
+    try:
+        return commit.author.login if commit.author else None
+    except GithubException:
+        return None
+
+
 def squash_commit_metadata(pr: PullRequest) -> tuple[str, dict[str, str]]:
     """Return the message and the author environment variables for the squashed commit.
 
@@ -387,13 +400,14 @@ def squash_commit_metadata(pr: PullRequest) -> tuple[str, dict[str, str]]:
     else with commits in the PR, or credited in a Co-authored-by trailer, becomes a
     co-author. The body lists the original commit messages, as GitHub's squash merge does.
     """
-    author = next((c for c in pr.commits if c.author and c.author.login == pr.author), pr.commits[0]).commit.author
+    author = next((c for c in pr.commits if author_login(c) == pr.author), pr.commits[0]).commit.author
 
     co_authors: dict[str, str] = {}
     entries = []
     for c in pr.commits:
         commit_author = c.commit.author
-        co_authors.setdefault(commit_author.email.lower(), f"{commit_author.name} <{commit_author.email}>")
+        if commit_author.email:  # a trailer needs an email address
+            co_authors.setdefault(commit_author.email.lower(), f"{commit_author.name} <{commit_author.email}>")
         for name, email in CO_AUTHOR_RE.findall(c.commit.message):
             co_authors.setdefault(email.lower(), f"{name} <{email}>")
         subject, _, body = CO_AUTHOR_RE.sub("", c.commit.message).strip().partition("\n")
