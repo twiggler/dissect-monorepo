@@ -12,12 +12,8 @@ The PR is squashed into one commit holding the changes GitHub shows under "Files
 with the paths rewritten to the monorepo layout. The commit is made on top of the target's
 main branch without touching the working tree of the checkout.
 
-The branch is always pushed to the `origin` remote of the checkout, and the PR is always
-opened on the target (--target, default: the monorepo):
-
-- Fork mode (origin is your fork of the target): no write access to the monorepo is
-  needed, so PR authors can migrate their own PRs and keep pushing to them.
-- Maintainer mode (origin is the target itself).
+The branch is pushed to the `origin` remote of the checkout, normally your fork of the
+monorepo, and the PR is opened on the target (--target, default: the monorepo).
 
 Always run with --dry-run first: it shows the commit and the draft PR body and checks that
 the changes apply, without pushing or creating anything.
@@ -158,7 +154,7 @@ def fetch_authenticated_user(client: httpx.Client) -> str:
 
 
 def is_user_account(client: httpx.Client, login: str) -> bool:
-    """Return False for organisations. "Allow edits by maintainers" only works on forks owned by a user."""
+    """Return False for organisations."""
     return api_get(client, f"/users/{login}").json()["type"] == "User"
 
 
@@ -390,8 +386,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Migrate a GitHub PR from a per-project repo to the dissect monorepo. "
-            "Run from a clone of your fork of the monorepo (fork mode), or from a clone of the "
-            "monorepo itself if you have write access (maintainer mode). "
+            "Run from a clone of your fork of the monorepo; the branch is pushed to its origin. "
             "Always run with --dry-run first."
         )
     )
@@ -423,7 +418,7 @@ def main() -> None:
     package_name = normalize_package_name(repo)
     origin_owner, origin_repo = parse_remote_url(get_remote_url(monorepo_path))
     target_owner, target_repo = parse_remote_url(args.target)
-    fork_mode = (origin_owner.lower(), origin_repo.lower()) != (target_owner.lower(), target_repo.lower())
+    from_fork = (origin_owner.lower(), origin_repo.lower()) != (target_owner.lower(), target_repo.lower())
     targets_monorepo = (target_owner.lower(), target_repo.lower()) == parse_remote_url(MONOREPO_URL)
 
     branch_name = f"migrate/{package_name}/pr-{pr_number}"
@@ -480,15 +475,9 @@ def main() -> None:
 
         migrated_by = fetch_authenticated_user(client)
 
-        if fork_mode:
-            maintainer_can_modify = is_user_account(client, origin_owner)
-            print(
-                f"Fork mode: pushing to {origin_owner}/{origin_repo}, opening PR on {target_owner}/{target_repo}",
-                file=sys.stderr,
-            )
-        else:
-            maintainer_can_modify = False
-            print(f"Maintainer mode: pushing to and opening PR on {target_owner}/{target_repo}", file=sys.stderr)
+        # "Allow edits by maintainers" only applies to PRs from a fork, and only to forks owned by a user.
+        maintainer_can_modify = from_fork and is_user_account(client, origin_owner)
+        print(f"Pushing to {origin_owner}/{origin_repo}, opening PR on {target_owner}/{target_repo}", file=sys.stderr)
 
         with tempfile.TemporaryDirectory(prefix="migrate_pr_") as tmp_dir:
             # Phase 3 — squash the PR and rewrite its paths
@@ -616,7 +605,7 @@ def main() -> None:
         pr_payload = {
             "title": f"[migrated] {title}",
             "body": pr_body,
-            "head": f"{origin_owner}:{branch_name}" if fork_mode else branch_name,
+            "head": f"{origin_owner}:{branch_name}",
             "base": MONOREPO_BRANCH,
             "draft": True,
         }

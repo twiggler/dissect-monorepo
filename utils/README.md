@@ -21,13 +21,13 @@ refused: their changes are already part of the monorepo.
 
 ### Workflow
 
-1. After go-live, PR authors migrate their own PRs in fork mode.
+1. After go-live, PR authors migrate their own PRs from a clone of their fork.
 2. Before archiving the legacy repositories, maintainers close the PRs that are still
    open, with a comment explaining how to migrate them. This has to happen first:
    PRs in an archived repository can no longer be closed and would stay open forever.
 3. Authors can still migrate a closed PR afterwards, also once its repository is
-   archived. Maintainers can migrate a PR in maintainer mode at any time, for example
-   when its author has gone quiet.
+   archived. Maintainers can migrate a PR at any time, for example when its author has
+   gone quiet.
 
 For step 2, list the open PRs first by running only the `gh pr list` command. If the
 monorepo takes over one of the legacy repositories, leave that one out.
@@ -46,25 +46,19 @@ See https://github.com/twiggler/dissect-monorepo/blob/master/utils/README.md for
 done
 ```
 
-### Modes
+### Where the branch goes
 
-The script pushes the branch to the `origin` remote of the clone it runs in, and opens
-the PR on the monorepo. `--target` overrides the monorepo URL, for example to test
-against a copy of the monorepo. The mode follows from comparing the two:
+The script pushes the branch to the `origin` remote of the clone it runs in, and opens the
+PR on the monorepo. `--target` overrides the monorepo URL, for example to test against a
+copy of the monorepo.
 
-| `origin` is | Mode | Who can push to the migrated PR |
-|---|---|---|
-| your fork of the monorepo | fork mode | the fork owner, and maintainers if the fork is user-owned |
-| the monorepo itself | maintainer mode | maintainers only |
+Run it from a clone of your fork, so you can keep pushing to the migrated PR. No write
+access to the monorepo is needed. The PR allows edits by maintainers; GitHub supports that
+for forks owned by a user, not for forks owned by an organisation.
 
-**Fork mode** needs no write access to the monorepo, so PR authors can migrate their own
-PRs and keep working on them. The PR is opened with "Allow edits by maintainers" enabled.
-GitHub supports that setting for user-owned forks only, so for a fork owned by an
-organisation, maintainers cannot push to the branch.
-
-**Maintainer mode** is for PRs a maintainer wants to finish, for example because the
-author has gone quiet. The author cannot push to the resulting branch; see
-[After migration](#after-migration) for how they can take over.
+Maintainers can also run it from a clone of the monorepo itself, for example to finish a
+PR whose author has gone quiet. The branch then lives in the monorepo and the author
+cannot push to it; see [After migration](#after-migration) for how they can take over.
 
 ### Prerequisites
 
@@ -72,21 +66,20 @@ author has gone quiet. The author cannot push to the resulting branch; see
 - [`uv`](https://docs.astral.sh/uv/) — used to run the script with its inline dependencies
 - [`git-lfs`](https://git-lfs.com) — to carry over test data stored in LFS
 - GitHub auth: either the `gh` CLI (`gh auth login`) or a `GITHUB_TOKEN` environment
-  variable holding a classic token with `repo` scope. Fine-grained tokens do not work in
-  fork mode: they cannot open PRs or post comments on repositories owned by someone else.
-- A clone of your fork of the monorepo (fork mode), or a clone of the monorepo itself
-  with write access (maintainer mode). `gh repo fork <monorepo> --clone` creates and
+  variable holding a classic token with `repo` scope. Fine-grained tokens do not work:
+  they cannot open PRs or post comments on repositories owned by someone else.
+- A clone of your fork of the monorepo. `gh repo fork <monorepo> --clone` creates and
   clones a fork in one step.
 
 ### Usage
 
 The script is not part of the monorepo, but uv can run it straight from its URL. Run it
-from inside your clone of the monorepo or of your fork:
+from inside your clone of the fork:
 
 ```sh
 SCRIPT=https://github.com/twiggler/dissect-monorepo/raw/master/utils/migrate_pr.py
 
-# Always dry-run first — shows the mode, the files, the commit and the draft PR body, and
+# Always dry-run first — shows the files, the commit and the draft PR body, and
 # checks that the changes apply. Nothing is pushed or created.
 uv run "$SCRIPT" https://github.com/fox-it/dissect.util/pull/42 --dry-run
 
@@ -103,8 +96,7 @@ uv run utils/migrate_pr.py https://github.com/fox-it/dissect.util/pull/42 \
 
 ### What it does
 
-1. Fetches the PR, its commits and its merge base from the GitHub API, and compares
-   `origin` with the target to determine the mode.
+1. Fetches the PR, its commits and its merge base from the GitHub API.
 2. Fetches the merge base and the head of the PR into a throwaway bare repository, and
    rewrites both trees to the monorepo layout:
    - `dissect/...` → `projects/<package>/src/dissect/...`
@@ -143,7 +135,8 @@ To keep working on it, switch to the branch; it tracks `origin`, so `git push` w
 git switch migrate/dissect.util/pr-42
 ```
 
-In maintainer mode the branch lives in the monorepo, so the PR author cannot push to it.
+When a maintainer migrated the PR from a clone of the monorepo, the branch lives in the
+monorepo, so the PR author cannot push to it.
 To continue the work, the author fetches the branch into a clone of their own fork and
 opens a PR from there; a maintainer then closes the draft:
 
@@ -156,7 +149,7 @@ git push origin <your-branch>
 ### Git LFS files
 
 Only the LFS files the PR adds or changes are downloaded, straight into the LFS store of
-your clone, and uploaded to the LFS store of `origin` (in fork mode, the fork).
+your clone, and uploaded to the LFS store of `origin`.
 
 ### When the changes do not apply
 
