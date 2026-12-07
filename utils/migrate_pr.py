@@ -99,6 +99,11 @@ MONOREPO_BRANCH = "main"
 #                          groups, tool config); old per-project changes would conflict or be wrong.
 DROP_PATHS = ("tox.ini", ".github", ".gitignore", ".git-blame-ignore-revs", "tests/_docs/Makefile", "pyproject.toml")
 
+# migrate/migrate.sh moves the package into src/ (--path-rename dissect/:src/dissect/); the
+# rest of the repository stays at the project root. rewrite_tree applies the same layout.
+PACKAGE_DIR = "dissect"
+SRC_DIR = "src"
+
 CO_AUTHOR_RE = re.compile(r"^co-authored-by:\s*(.+?)\s*<([^>]+)>\s*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -363,8 +368,21 @@ def fetch_source(tmp_dir: str, pr: PullRequest, auth: dict[str, str]) -> None:
 
 
 def mktree(entries: list[str], cwd: str) -> str:
-    """Write a tree object from `git ls-tree -z` style entries and return its id."""
+    """Write a tree object from `git ls-tree -z` style entries and return its id.
+
+    git mktree does not check for duplicate names; it writes a corrupt tree instead.
+    """
     return git(["mktree", "-z"], cwd=cwd, input="".join(f"{entry}\0" for entry in entries)).stdout.strip()
+
+
+def tree_entry(name: str, tree_id: str) -> str:
+    """Return a `git ls-tree` style entry for a directory."""
+    return f"040000 tree {tree_id}\t{name}"
+
+
+def entry_name(entry: str) -> str:
+    """Return the file name of a `git ls-tree -z` entry: everything after the first tab."""
+    return entry.partition("\t")[2]
 
 
 def rewrite_tree(commit: str, package_name: str, cwd: str) -> str:
@@ -373,15 +391,15 @@ def rewrite_tree(commit: str, package_name: str, cwd: str) -> str:
     dissect/ moves to projects/<package>/src/dissect/, everything else to projects/<package>/.
     The entries keep pointing at the existing objects, so no file contents are touched.
     """
-    entries = []
-    for entry in git(["ls-tree", "-z", commit], cwd=cwd).stdout.split("\0"):
-        if not entry:
-            continue
-        if entry.partition("\t")[2] == "dissect":
-            entry = f"040000 tree {mktree([entry], cwd)}\tsrc"
-        entries.append(entry)
+    entries = [entry for entry in git(["ls-tree", "-z", commit], cwd=cwd).stdout.split("\0") if entry]
+    if {PACKAGE_DIR, SRC_DIR} <= {entry_name(entry) for entry in entries}:
+        sys.exit(f"error: {commit} already has a top-level {SRC_DIR}/, so its {PACKAGE_DIR}/ cannot move there.")
+
+    entries = [
+        tree_entry(SRC_DIR, mktree([entry], cwd)) if entry_name(entry) == PACKAGE_DIR else entry for entry in entries
+    ]
     for directory in (package_name, "projects"):
-        entries = [f"040000 tree {mktree(entries, cwd)}\t{directory}"]
+        entries = [tree_entry(directory, mktree(entries, cwd))]
     return mktree(entries, cwd)
 
 
