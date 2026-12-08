@@ -19,33 +19,6 @@ on the original PR.
 The PR may be open or closed, and the legacy repository may be archived. Merged PRs are
 refused: their changes are already part of the monorepo.
 
-### Workflow
-
-1. After go-live, PR authors migrate their own PRs from a clone of their fork.
-2. Before archiving the legacy repositories, maintainers close the PRs that are still
-   open, with a comment explaining how to migrate them. This has to happen first:
-   PRs in an archived repository can no longer be closed and would stay open forever.
-3. Authors can still migrate a closed PR afterwards, also once its repository is
-   archived. Maintainers can migrate a PR at any time, for example when its author has
-   gone quiet.
-
-For step 2, list the open PRs first by running only the `gh pr list` command. If the
-monorepo takes over one of the legacy repositories, leave that one out.
-
-```sh
-SCRIPT=https://github.com/twiggler/dissect-monorepo/raw/master/utils/migrate_pr.py
-for repo in $(sed 's/^github\.com://' migrate/project-list); do
-  for url in $(gh pr list --repo "$repo" --state open --limit 1000 --json url --jq '.[].url'); do
-    gh pr close "$url" --comment "This repository has moved to the dissect monorepo and will be archived. \
-To continue this PR there, run this from a clone of your fork of the monorepo:
-
-    uv run $SCRIPT $url
-
-See https://github.com/twiggler/dissect-monorepo/blob/master/utils/README.md for details."
-  done
-done
-```
-
 ### Where the branch goes
 
 The script pushes the branch to the `origin` remote of the clone it runs in, and opens the
