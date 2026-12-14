@@ -53,19 +53,19 @@ index=$(uv run --python "$TOOLING_PYTHON" .monorepo/resolve_index.py "$role")
 # Expand "all"
 # ---------------------------------------------------------------------------
 if [[ "${raw_packages[*]}" == "all" ]]; then
-    mapfile -t requested < <(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py list-packages)
+    requested=$(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py list-packages)
 else
-    requested=("${raw_packages[@]}")
+    requested="${raw_packages[*]}"
 fi
 
 # ---------------------------------------------------------------------------
 # Filter to pending projects only
 # ---------------------------------------------------------------------------
-mapfile -t pending_all < <(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py pending-releases --names)
+pending_all=$(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py pending-releases --names)
 
 to_release=()
-for pkg in "${requested[@]}"; do
-    if printf '%s\n' "${pending_all[@]}" | grep -qxF "$pkg"; then
+for pkg in $requested; do
+    if grep -qxF "$pkg" <<< "$pending_all"; then
         to_release+=("$pkg")
     else
         echo "[skip] $pkg — already released (no pending tag)"
@@ -96,7 +96,6 @@ done
 # Build phase — all projects must build before any are published
 # ---------------------------------------------------------------------------
 echo "=== Build phase ==="
-declare -A dist_dirs
 for pkg in "${to_release[@]}"; do
     [[ "$pkg" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "error: invalid project name: $pkg" >&2; exit 1; }
     out="dist/${pkg}"
@@ -104,17 +103,15 @@ for pkg in "${to_release[@]}"; do
     find "$out" -mindepth 1 -delete
     echo "--- Building $pkg ---"
     uv build --package "$pkg" --out-dir "$out"
-
-    dist_dirs["$pkg"]="$out"
 done
 echo
 
 # ---------------------------------------------------------------------------
-# Collect name/version for each project (needed for tagging)
+# Collect the tag (<name>/<version>) for each project
 # ---------------------------------------------------------------------------
-declare -A versions
-while IFS=' ' read -r name ver; do versions["$name"]="$ver"; done \
-    < <(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py package-version "${to_release[@]}")
+versions=$(uv run --python "$TOOLING_PYTHON" .monorepo/bump_version.py package-version "${to_release[@]}")
+tags=()
+while IFS=' ' read -r name ver; do tags+=("$name/$ver"); done <<< "$versions"
 
 # ---------------------------------------------------------------------------
 # Publish phase
@@ -122,7 +119,7 @@ while IFS=' ' read -r name ver; do versions["$name"]="$ver"; done \
 echo "=== Publish phase (target: $role, index: $index) ==="
 for pkg in "${to_release[@]}"; do
     echo "--- Publishing $pkg ---"
-    uv publish --index "$index" "${dist_dirs[$pkg]}"/*
+    uv publish --index "$index" "dist/${pkg}"/*
 done
 echo
 
@@ -140,9 +137,7 @@ if [[ "$role" != "production" ]]; then
 fi
 
 echo "=== Tagging ==="
-for pkg in "${to_release[@]}"; do
-    version="${versions[$pkg]}"
-    tag="${pkg}/${version}"
+for tag in "${tags[@]}"; do
     git tag "$tag"
     git push origin "$tag"
     echo "  tagged and pushed: $tag"

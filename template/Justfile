@@ -4,6 +4,8 @@
 #   just test <project> <env>
 #   just test-affected
 #   just test-affected origin/main 3.11
+#
+# Recipes must run on bash 3.2, the version macOS ships: no mapfile, no declare -A.
 
 set minimum-version := "1.55.0"
 set default-list := true
@@ -232,8 +234,8 @@ test-all env=default_python *args:
 test-all-envs:
     #!/usr/bin/env bash
     set -euo pipefail
-    mapfile -t envs < <(uv run --python "{{tooling_python}}" .monorepo/python_versions.py --format versions)
-    for env in "${envs[@]}"; do
+    envs=$(uv run --python "{{tooling_python}}" .monorepo/python_versions.py --format versions)
+    for env in $envs; do
         echo "=== Testing with Python $env ==="
         just test-all "$env"
     done
@@ -273,12 +275,12 @@ build-native-inplace project env=default_python:
 build-all-native-inplace env=default_python:
     #!/usr/bin/env bash
     set -euo pipefail
-    mapfile -t native_projects < <(uv run --python "{{tooling_python}}" .monorepo/native_projects.py)
-    if [[ ${#native_projects[@]} -eq 0 ]]; then
+    native_projects=$(uv run --python "{{tooling_python}}" .monorepo/native_projects.py)
+    if [[ -z "$native_projects" ]]; then
         echo "No native projects found."
         exit 0
     fi
-    for pkg in "${native_projects[@]}"; do
+    for pkg in $native_projects; do
         echo "--- Building native extension for $pkg with Python {{env}} ---"
         just build-native-inplace "$pkg" {{env}}
     done
@@ -352,8 +354,8 @@ build-native-wheels pkg archs="auto":
             --output-dir "$out" \
             "projects/{{pkg}}"
     # --- abi3audit (verify stable-ABI compliance of abi3 wheels) ---
-    mapfile -t abi3_wheels < <(ls "$out"/*-abi3-*.whl 2>/dev/null || true)
-    if [[ ${#abi3_wheels[@]} -gt 0 ]]; then
+    abi3_wheels=("$out"/*-abi3-*.whl)
+    if [[ -e "${abi3_wheels[0]}" ]]; then
         echo "--- Running abi3audit for {{pkg}} ---"
         uv tool run abi3audit --strict --report "${abi3_wheels[@]}"
     fi
@@ -369,11 +371,10 @@ build-native-wheels pkg archs="auto":
 test-native-wheels archs="auto" packages="all":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{packages}}" == "all" ]]; then
-        mapfile -t to_build < <(uv run --python "{{tooling_python}}" .monorepo/native_projects.py)
-    else
-        read -ra to_build <<< "{{packages}}"
+    to_build="{{packages}}"
+    if [[ "$to_build" == "all" ]]; then
+        to_build=$(uv run --python "{{tooling_python}}" .monorepo/native_projects.py)
     fi
-    for pkg in "${to_build[@]}"; do
+    for pkg in $to_build; do
         just build-native-wheels "$pkg" "{{archs}}"
     done
