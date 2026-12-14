@@ -51,8 +51,13 @@ the changes apply, without pushing or creating anything.
 #    the clone's LFS store (fetch_lfs_objects).
 #
 # 5. Push the commit to origin as migrate/<package>/pr-<N>, LFS objects first
-#    (push_branch). Open a draft PR on the target (open_draft_pr) and, when the target is
-#    the real monorepo, comment on the original PR.
+#    (push_branch). Open a draft PR on the target (open_draft_pr), then comment on the
+#    original PR and close it (close_original), so that the legacy PRs that are still open
+#    are the ones left to migrate.
+#
+# References such as #123 in the title, description and commit messages would point at an
+# unrelated issue in the monorepo, so they get the legacy repo's name in front
+# (qualify_refs), as migrate/migrate.sh does for the imported history.
 #
 # Why squash: replaying the PR's commits one by one breaks for PRs that merged the legacy
 # default branch into their branch, about a third of them. The merged commits would be
@@ -81,7 +86,7 @@ GITHUB_API = "https://api.github.com"
 MONOREPO_URL = "https://github.com/fox-it/dissect"
 # Owner of the legacy per-project repositories. A migration shows up on the original PR: the
 # new PR's body and commit message link it, the body mentions people, and the script
-# comments on it. So a real run from a legacy PR is only allowed when it targets the real
+# comments on it and closes it. So a real run from a legacy PR is only allowed when it targets the real
 # monorepo; test runs against a copy use --dry-run, or a PR in a sandbox copy of a legacy repo.
 LEGACY_OWNER = "fox-it"
 # The repository migrated PRs are opened on. Switch to MONOREPO_URL at go-live; until then
@@ -107,6 +112,11 @@ DROP_PATHS = ("tox.ini", ".github", ".gitignore", ".git-blame-ignore-revs", "tes
 PACKAGE_DIR = "dissect"
 SRC_DIR = "src"
 
+# git lfs ls-files --json, see changed_lfs_objects, was added in this version.
+MIN_GIT_LFS = (3, 2, 0)
+
+# A reference to an issue or PR in the same repo, or code, in which GitHub doesn't link them.
+REF_OR_CODE_RE = re.compile(r"```.*?```|`[^`\n]+`|(?<![\w/&])#(\d+)\b", re.DOTALL)
 CO_AUTHOR_RE = re.compile(r"^co-authored-by:\s*(.+?)\s*<([^>]+)>\s*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -144,6 +154,7 @@ class PullRequest:
     commits: list[GithubCommit]  # the PR's own commits, oldest first; merges of the base branch are left out
     stacked: bool  # based on another PR's branch instead of the default branch
     archived: bool  # the legacy repository is archived
+    is_open: bool
 
 
 @dataclass(frozen=True)
@@ -269,6 +280,11 @@ def parse_remote_url(url: str) -> Repo:
 # ── Step 1: read the PR ───────────────────────────────────────────────────────
 
 
+def qualify_refs(text: str, repo: Repo) -> str:
+    """Turn #123 into owner/repo#123, so that it still points at the legacy repository."""
+    return REF_OR_CODE_RE.sub(lambda m: f"{repo}#{m[1]}" if m[1] else m[0], text)
+
+
 def load_pr(gh: Github, url: str) -> PullRequest:
     repo, number = parse_pr_url(url)
     print(f"Fetching PR data for {url} ...", file=sys.stderr)
@@ -296,8 +312,8 @@ def load_pr(gh: Github, url: str) -> PullRequest:
         url=url,
         repo=repo,
         number=number,
-        title=gh_pr.title,
-        body=gh_pr.body or "",
+        title=qualify_refs(gh_pr.title, repo),
+        body=qualify_refs(gh_pr.body or "", repo),
         author=gh_pr.user.login,
         base_ref=base_ref,
         head_sha=gh_pr.head.sha,
@@ -305,6 +321,7 @@ def load_pr(gh: Github, url: str) -> PullRequest:
         commits=commits,
         stacked=stacked,
         archived=gh_repo.archived,
+        is_open=gh_pr.state == "open",
     )
 
 
@@ -408,9 +425,10 @@ def squash_commit_metadata(pr: PullRequest) -> tuple[str, dict[str, str]]:
         commit_author = c.commit.author
         if commit_author.email:  # a trailer needs an email address
             co_authors.setdefault(commit_author.email.lower(), f"{commit_author.name} <{commit_author.email}>")
-        for name, email in CO_AUTHOR_RE.findall(c.commit.message):
+        text = qualify_refs(c.commit.message, pr.repo)
+        for name, email in CO_AUTHOR_RE.findall(text):
             co_authors.setdefault(email.lower(), f"{name} <{email}>")
-        subject, _, body = CO_AUTHOR_RE.sub("", c.commit.message).strip().partition("\n")
+        subject, _, body = CO_AUTHOR_RE.sub("", text).strip().partition("\n")
         entries.append(f"* {subject}" + (f"\n\n{body.strip()}" if body.strip() else ""))
     co_authors.pop(author.email.lower(), None)
 
@@ -546,6 +564,32 @@ def open_draft_pr(gh: Github, pr: PullRequest, body: str, target: Repo, origin: 
     return new_pr.html_url
 
 
+def close_original(gh: Github, pr: PullRequest, new_pr_url: str) -> None:
+    """Point the original PR to the new one and close it.
+
+    Not everyone may close it: that takes the PR's author or write access to the legacy repo.
+    The migration itself is done by now, so a failure is only a warning.
+    """
+    action = "comment on"
+    try:
+        original = gh.get_repo(str(pr.repo), lazy=True).get_pull(pr.number)
+        original.create_issue_comment(
+            f"This PR has been migrated to the dissect monorepo and continues there: {new_pr_url}"
+        )
+        if pr.is_open:
+            action = "close"
+            original.edit(state="closed")
+    except GithubException as exc:
+        reason = github_error(exc).removeprefix("error: ")
+        print(
+            f"warning: could not {action} {pr.url}: {reason}\n"
+            f"Please close it yourself, or ask a maintainer to, so that it is not migrated twice.",
+            file=sys.stderr,
+        )
+    else:
+        print("Original PR: comment posted" + (", closed." if pr.is_open else "."), file=sys.stderr)
+
+
 def print_dry_run(squash: Squash, commit: str, body: str, target: Repo, monorepo_path: Path) -> None:
     print("\n=== FILES ===\n")
     for path in sorted(squash.changed):
@@ -614,10 +658,23 @@ def main() -> None:
         sys.exit(github_error(exc))
 
 
-def migrate(args: argparse.Namespace) -> None:
-    if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode != 0:
-        sys.exit("error: git-lfs is required but not installed. See https://git-lfs.com.")
+def check_git_lfs() -> None:
+    """Exit unless git-lfs is installed and recent enough."""
+    required = ".".join(map(str, MIN_GIT_LFS))
+    proc = subprocess.run(["git", "lfs", "version"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.exit(f"error: git-lfs {required} or newer is required but not installed. See https://git-lfs.com.")
+    # For example: git-lfs/3.7.1 (GitHub; linux amd64; go 1.26.5)
+    version = re.match(r"git-lfs/(\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if version and tuple(map(int, version.groups())) < MIN_GIT_LFS:
+        sys.exit(
+            f"error: git-lfs {required} or newer is required, but {version[0]} is installed. To upgrade, see\n"
+            f"https://github.com/git-lfs/git-lfs/blob/main/INSTALLING.md."
+        )
 
+
+def migrate(args: argparse.Namespace) -> None:
+    check_git_lfs()
     monorepo_path = Path(args.monorepo_path).resolve()
     source, pr_number = parse_pr_url(args.pr_url)
     package_name = normalize_package_name(source.name)
@@ -625,9 +682,9 @@ def migrate(args: argparse.Namespace) -> None:
     target = parse_remote_url(args.target)
     if source.owner.lower() == LEGACY_OWNER and not target.same_as(parse_remote_url(MONOREPO_URL)) and not args.dry_run:
         sys.exit(
-            f"error: {target} is not the monorepo, and a real run would still show up on {args.pr_url}:\n"
-            f"the new PR and its commit link it, and the PR body mentions people. Use --dry-run, or\n"
-            f"test with a PR from a copy of {source.name} outside {LEGACY_OWNER}."
+            f"error: {target} is not the monorepo, but a real run would comment on {args.pr_url}\n"
+            f"and close it, link it from the new PR, and mention people. Use --dry-run, or test with a PR\n"
+            f"from a copy of {source.name} outside {LEGACY_OWNER}."
         )
 
     branch_name = f"migrate/{package_name}/pr-{pr_number}"
@@ -643,9 +700,9 @@ def migrate(args: argparse.Namespace) -> None:
     pr = load_pr(gh, args.pr_url)
 
     # Closed PRs and archived repositories can still be migrated: everything the script
-    # reads stays available. Archived repositories just don't accept the comment.
+    # reads stays available. Archived repositories are read-only, so the original PR stays as it is.
     if pr.archived:
-        print(f"Note: {pr.repo} is archived; the original PR gets no comment.", file=sys.stderr)
+        print(f"Note: {pr.repo} is archived; the original PR will not be commented on or closed.", file=sys.stderr)
     print(f"Pushing to {origin}, opening PR on {target}", file=sys.stderr)
 
     with tempfile.TemporaryDirectory(prefix="migrate_pr_") as tmp_dir:
@@ -654,6 +711,8 @@ def migrate(args: argparse.Namespace) -> None:
         body = build_pr_body(pr, squash, package_name, gh.get_user().login)
         if args.dry_run:
             print_dry_run(squash, commit, body, target, monorepo_path)
+            if pr.is_open and not pr.archived:
+                print(f"A real run also comments on {pr.url} and closes it.")
             return
         fetch_lfs_objects(squash, pr, monorepo_path, tmp_dir, auth)
 
@@ -663,9 +722,7 @@ def migrate(args: argparse.Namespace) -> None:
     print(f"Draft PR created: {new_pr_url}", file=sys.stderr)
 
     if not pr.archived:
-        comment = f"This PR has been migrated to the dissect monorepo: {new_pr_url}"
-        gh.get_repo(str(pr.repo), lazy=True).get_issue(pr.number).create_comment(comment)
-        print("Comment posted on original PR.", file=sys.stderr)
+        close_original(gh, pr, new_pr_url)
 
     print(f"\nDone! Review the draft and un-draft when ready: {new_pr_url}")
 

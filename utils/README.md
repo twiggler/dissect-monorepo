@@ -13,8 +13,8 @@ Utilities for one-off operations. These scripts are not deployed to the monorepo
 
 Migrates a pull request from a legacy per-project repository to the monorepo. It squashes
 the PR into one commit with the paths rewritten to the monorepo layout, creates that commit
-on a new branch, pushes the branch, opens a draft PR on the monorepo, and posts a comment
-on the original PR.
+on a new branch, pushes the branch, opens a draft PR on the monorepo, and comments on the
+original PR and closes it.
 
 The PR may be open or closed, and the legacy repository may be archived. Merged PRs are
 refused: their changes are already part of the monorepo.
@@ -25,10 +25,10 @@ The script pushes the branch to the `origin` remote of the clone it runs in, and
 PR on the monorepo. `--target` overrides the monorepo URL, for example to test against a
 copy of the monorepo.
 
-A migration shows up on the original PR even without the comment: the new PR and its
-commit link it, and the PR body mentions people. So against anything other than
-`fox-it/dissect`, a PR from a `fox-it` repository can only be migrated with `--dry-run`. To
-test real runs, migrate PRs from a copy of a legacy repository outside `fox-it` instead.
+A migration comments on the original PR and closes it, links it from the new PR, and
+mentions people. So against anything other than `fox-it/dissect`, a PR from a `fox-it`
+repository can only be migrated with `--dry-run`. To test real runs, migrate PRs from a
+copy of a legacy repository outside `fox-it` instead.
 
 Run it from a clone of your fork, so you can keep pushing to the migrated PR. No write
 access to the monorepo is needed. The PR allows edits by maintainers; GitHub supports that
@@ -42,12 +42,25 @@ cannot push to it; see [After migration](#after-migration) for how they can take
 
 - Python 3.11+
 - [`uv`](https://docs.astral.sh/uv/) — used to run the script with its inline dependencies
-- [`git-lfs`](https://git-lfs.com) — to carry over test data stored in LFS
+- [`git-lfs`](https://git-lfs.com) 3.2.0 or newer — to carry over test data stored in LFS.
+  Ubuntu 22.04 ships 3.0.2; see [Upgrading git-lfs on Ubuntu 22.04](#upgrading-git-lfs-on-ubuntu-2204).
 - GitHub auth: either the `gh` CLI (`gh auth login`) or a `GITHUB_TOKEN` environment
   variable holding a classic token with `repo` scope. Fine-grained tokens do not work:
   they cannot open PRs or post comments on repositories owned by someone else.
 - A clone of your fork of the monorepo. `gh repo fork <monorepo> --clone` creates and
   clones a fork in one step.
+
+#### Upgrading git-lfs on Ubuntu 22.04
+
+Ubuntu 24.04 and later ship a recent enough version. On 22.04, install git-lfs from the
+project's own package repository, as its
+[installation guide](https://github.com/git-lfs/git-lfs/blob/main/INSTALLING.md) describes.
+The first command runs a script as root that adds the repository, so review it first:
+
+```sh
+curl -s https://packagecloud.io/install/repositories/github/git-lfs/script.deb.sh | sudo bash
+sudo apt-get install git-lfs
+```
 
 ### Usage
 
@@ -88,12 +101,15 @@ uv run utils/migrate_pr.py https://github.com/fox-it/dissect.util/pull/42 \
    working tree and current branch are not touched.
 4. The commit's author is the PR author, as they appear in their own commits. Other
    commit authors become `Co-authored-by:` trailers, and the message lists the original
-   commit messages and ends with a `Migrated-from:` trailer.
+   commit messages and ends with a `Migrated-from:` trailer. References such as `#123` in
+   the title, description and commit messages become `fox-it/<repo>#123`, because in the
+   monorepo `#123` is something else.
 5. Creates the local branch `migrate/<package>/pr-<N>`, pushes it to `origin` and opens a
    draft PR on the target titled `[migrated] <original title>`.
-6. Posts a comment on the original PR with a link to the new draft. This step is skipped
-   if the legacy repository is archived, because archived repositories don't accept
-   comments.
+6. Comments on the original PR with a link to the new draft, and closes it, so that the
+   legacy PRs that are still open are the ones left to migrate. Only the PR's author and
+   people with write access can close it; for others the script prints a warning. This
+   step is skipped if the legacy repository is archived, because that makes it read-only.
 
 The PR is always squashed. Replaying its commits one by one fails for PRs that merged the
 legacy default branch into their branch, which about a third of the open PRs did. The
@@ -103,8 +119,8 @@ survived the merge.
 ### After migration
 
 The resulting PR is a **draft**. Review the diff, address any warnings noted in the
-PR body, then mark it ready for review. The original PR can be closed once the
-migrated one is merged.
+PR body, then mark it ready for review. The original PR is closed, so continue the
+discussion on the new one.
 
 To keep working on it, switch to the branch; it tracks `origin`, so `git push` works:
 
