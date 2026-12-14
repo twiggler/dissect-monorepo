@@ -31,17 +31,18 @@ fi
 # Resolve the release role to a concrete package index name.
 index=$(uv run --python "$TOOLING_PYTHON" .monorepo/resolve_index.py "$target")
 
-# Expand "all" to the full list of native projects.
+native_projects=$(uv run --python "$TOOLING_PYTHON" .monorepo/native_projects.py)
+
+# Expand "all" to the full list of native projects, joined with spaces:
+# $GITHUB_OUTPUT needs the value on a single line.
 if [[ "$pkg" == "all" ]]; then
-    mapfile -t pkgs < <(uv run --python "$TOOLING_PYTHON" .monorepo/native_projects.py)
-    pkg="${pkgs[*]}"
+    pkg="${native_projects//$'\n'/ }"
 fi
 
 # Check whether any of the requested projects is a native project.
-mapfile -t native_projects < <(uv run --python "$TOOLING_PYTHON" .monorepo/native_projects.py)
 is_native=false
 for p in $pkg; do
-    if printf '%s\n' "${native_projects[@]}" | grep -qxF "$p"; then
+    if grep -qxF "$p" <<< "$native_projects"; then
         is_native=true
         break
     fi

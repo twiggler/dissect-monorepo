@@ -82,10 +82,6 @@ jobs:
         with:
           platforms: ${{ matrix.qemu-platform }}
 
-      - name: Install bash 5 (macOS)
-        if: runner.os == 'macOS'
-        run: brew install bash
-
       - name: Build native wheels
         env:
           PACKAGES: ${{ inputs.packages }}
