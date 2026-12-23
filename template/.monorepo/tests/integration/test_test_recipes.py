@@ -6,7 +6,7 @@ of the monorepo fixture, so each test takes seconds. Verifies that:
 - a project without tests does not count as a failure
 - Ctrl-C stops the whole run instead of only the current project
 - test-affected fails on an unknown ref instead of reporting "nothing affected"
-- test-affected sees new files that are not yet git-added
+- test-affected sees new files that are not yet git-added, but not in-place native builds
 - extra pytest arguments reach pytest intact
 """
 
@@ -196,6 +196,32 @@ def test_test_affected_includes_untracked_files(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert _ran(log) == ["alpha"]
+
+
+def test_test_affected_ignores_native_inplace_builds(tmp_path):
+    """The extension that build-native-inplace writes is not a change, on any platform.
+
+    test-native-affected builds before it computes the affected projects, so an
+    extension that .gitignore misses would make every dependent project count as changed.
+    """
+    root, log = tmp_path / "ws", tmp_path / "ran.log"
+    _make_workspace(root, {"alpha": FAIL})
+    (root / ".gitignore").write_text((ROOT_DIR / ".gitignore").read_text())
+    _commit_all(root)
+    for name in [
+        "_native.cpython-312-x86_64-linux-gnu.so",
+        "_native.cpython-313t-darwin.so",
+        "_native.cp312-win_amd64.pyd",
+        "_native.pypy311-pp73-x86_64-linux-gnu.so",
+        "_native.pypy311-pp73-win_amd64.pyd",
+    ]:
+        (root / "projects" / "alpha" / name).write_bytes(b"")
+
+    result = _just(root, log, "test-affected", "HEAD", PY)
+
+    assert result.returncode == 0, result.stderr
+    assert "No projects affected. Nothing to do." in result.stdout.splitlines()
+    assert _ran(log) == []
 
 
 def test_test_affected_with_nothing_affected(tmp_path):
